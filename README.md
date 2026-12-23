@@ -15,7 +15,7 @@ Look inside ZIP, RAR and 7z archives on a Mac without extracting them. Click a f
 - **Finds split archives.** Open any part (`.part1.rar`, `.r00`, `.001`) and it reads the whole set.
 - **Opens archives inside archives** in their own window.
 
-If Space in Finder still shows a plain icon, turn Peel on in System Settings > General > Login Items & Extensions > Quick Look.
+Open Peel once to turn this on in Finder. If Space still shows a plain icon, switch Peel on in System Settings > General > Login Items & Extensions > Quick Look.
 
 <img src="docs/finder.png" width="600" alt="Finder's Quick Look listing the files in a ZIP archive">
 
