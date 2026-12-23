@@ -40,6 +40,9 @@
 				<string>public.cpio-archive</string>
 				<string>com.apple.xar-archive</string>
 				<string>public.iso-image</string>
+				<string>org.gnu.gnu-zip-archive</string>
+				<string>public.bzip2-archive</string>
+				<string>org.tukaani.xz-archive</string>
 			</array>
 			<key>QLSupportsSearchableItems</key>
 			<false/>
