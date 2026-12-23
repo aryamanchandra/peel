@@ -7,16 +7,18 @@ final class ArchiveDocument: NSDocument {
 
     override func makeWindowControllers() {
         guard let fileURL else { return }
+        delegate.closeWelcome()
         let browser = Browser(url: fileURL)
         let window = NSWindow(contentViewController: browser)
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 860, height: 540))
-        window.contentMinSize = NSSize(width: 480, height: 280)
+        window.setContentSize(NSSize(width: 940, height: 600))
+        window.contentMinSize = NSSize(width: 560, height: 340)
         let toolbar = NSToolbar(identifier: "browser")
         toolbar.delegate = browser
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
         window.center()
         addWindowController(NSWindowController(window: window))
     }
@@ -30,14 +32,24 @@ final class ArchiveDocument: NSDocument {
 final class DocumentController: NSDocumentController {
     /// An archive opened from inside another is a temporary copy that won't be there next time.
     override func noteNewRecentDocumentURL(_ url: URL) { if !Previews.contains(url) { super.noteNewRecentDocumentURL(url) } }
+
+    override func beginOpenPanel(_ panel: NSOpenPanel, forTypes types: [String]?, completionHandler: @escaping (Int) -> Void) {
+        panel.message = "Choose an archive to look inside."
+        super.beginOpenPanel(panel, forTypes: types, completionHandler: completionHandler)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// There's no blank document to show, so starting up or clicking the Dock icon with nothing open asks for an archive.
+    private var welcome: Welcome?
+
+    /// Starting up, or clicking the Dock icon, with nothing open.
     func applicationOpenUntitledFile(_: NSApplication) -> Bool {
-        NSDocumentController.shared.openDocument(nil)
+        welcome = welcome ?? Welcome()
+        welcome?.showWindow(nil)
         return true
     }
+    func closeWelcome() { welcome?.close() }
+    @objc func openWebsite(_: Any?) { NSWorkspace.shared.open(URL(string: "https://apps.aryamanchandra.com/peel")!) }
     func applicationSupportsSecureRestorableState(_: NSApplication) -> Bool { true }
     func applicationWillTerminate(_: Notification) { Previews.clear() }
 }
@@ -72,7 +84,8 @@ func makeMenu() -> NSMenu {
         item("Open…", #selector(NSDocumentController.openDocument(_:)), "o"), /* AppKit adds Open Recent here */ .separator(),
         item("Open Selection", #selector(Browser.openSelection), String(UnicodeScalar(NSDownArrowFunctionKey)!)),
         item("Quick Look", #selector(Browser.togglePreview), "y"),
-        item("Extract…", #selector(Browser.extractSelection), "e"), .separator(),
+        item("Extract", #selector(Browser.extractSelection), "e"),
+        item("Extract To…", #selector(Browser.extractTo), "e", [.command, .shift]), .separator(),
         item("Close", #selector(NSWindow.performClose), "w"),
     ])
     menu("Edit", [
@@ -81,12 +94,14 @@ func makeMenu() -> NSMenu {
         item("Paste", #selector(NSText.paste), "v"), item("Select All", #selector(NSText.selectAll), "a"), .separator(),
         item("Find", #selector(Browser.find), "f"),
     ])
-    menu("View", [item("Enter Full Screen", #selector(NSWindow.toggleFullScreen), "f", [.command, .control])])
+    menu("View", [
+        item("Hide Preview", #selector(Browser.togglePane), "p", [.command, .option]), .separator(),
+        item("Enter Full Screen", #selector(NSWindow.toggleFullScreen), "f", [.command, .control])])
     NSApp.windowsMenu = menu("Window", [
         item("Minimize", #selector(NSWindow.performMiniaturize), "m"), item("Zoom", #selector(NSWindow.performZoom)), .separator(),
         item("Bring All to Front", #selector(NSApplication.arrangeInFront)),
     ])
-    NSApp.helpMenu = menu("Help", [])
+    NSApp.helpMenu = menu("Help", [item("Peel Website", #selector(AppDelegate.openWebsite))])
     return bar
 }
 

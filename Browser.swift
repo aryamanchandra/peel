@@ -2,7 +2,7 @@ import AppKit
 import Quartz
 import UniformTypeIdentifiers
 
-/// The window's content: the archive's tree, a status bar, and everything you can do with a selection.
+/// The window's content: the archive's files, a look at the selected one, and a bar for taking them out.
 final class Browser: NSViewController {
     private var archive: Archive?
     private let url: URL
@@ -13,6 +13,16 @@ final class Browser: NSViewController {
     private let status = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+    private let showButton = NSButton(title: "Show in Finder", target: nil, action: nil)
+    private let extractButton = PrimaryButton("Extract All", target: nil, action: #selector(extractSelection))
+    private let placeButton = NSPopUpButton(frame: .zero, pullsDown: true)
+    private lazy var pane = PreviewPane()
+    private let split = NSSplitView()
+
+    /// Where Extract puts things.
+    private lazy var place: URL = Self.defaultPlace(for: url) { didSet { placeButton.menu.map(menuNeedsUpdate) } }
+    /// What the last Extract made.
+    private var extracted: [URL] = []
     private lazy var searchItem = NSSearchToolbarItem(itemIdentifier: .search)
 
     /// Folders' contents as shown, filled in as they're opened. Emptied when the sort order or search changes.
@@ -26,7 +36,8 @@ final class Browser: NSViewController {
     private weak var previewPanel: QLPreviewPanel?
     private var previewed: Node?
     private var previewJob: Progress?
-    private var previewFiles: [ObjectIdentifier: URL] = [:]
+    private var previewProblem: String?
+    private var previewFiles: [(node: Node, url: URL)] = [] // oldest first
 
     /// Set in Finder's Quick Look, where the archive can only be looked at: no opening, extracting or dragging.
     private let onLoad: ((Error?) -> Void)?
@@ -41,28 +52,35 @@ final class Browser: NSViewController {
     // MARK: - Layout
 
     override func loadView() {
-        for (id, title, width) in [("name", "Name", 380.0), ("date", "Date Modified", 160), ("size", "Size", 90), ("kind", "Kind", 170)] {
+        // Finder's Quick Look has no preview beside the list, so the details go in columns there.
+        let columns = onLoad == nil ? [("name", "Name", 400.0), ("size", "Size", 90)]
+            : [("name", "Name", 380), ("date", "Date Modified", 185), ("size", "Size", 90), ("kind", "Kind", 160)]
+        for (id, title, width) in columns {
             let column = NSTableColumn(identifier: .init(id))
             column.title = title
             column.width = width
-            column.minWidth = 60
-            column.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: id == "name" || id == "kind")
+            column.minWidth = id == "name" ? 160 : 60
+            column.sortDescriptorPrototype = Self.sort(by: id)
             if id == "size" { column.headerCell.alignment = .right }
             outline.addTableColumn(column)
         }
         outline.outlineTableColumn = outline.tableColumns[0]
-        outline.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
-        outline.usesAlternatingRowBackgroundColors = true
+        outline.sortDescriptors = [Self.sort(by: "name")]
         outline.allowsMultipleSelection = true
         outline.autoresizesOutlineColumn = false
         outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        outline.rowSizeStyle = .custom
+        outline.rowHeight = 30
+        outline.indentationPerLevel = 18
         outline.dataSource = self
         outline.delegate = self
         outline.target = self
+        outline.action = #selector(clicked)
         outline.setDraggingSourceOperationMask(.copy, forLocal: false)
         outline.setDraggingSourceOperationMask([], forLocal: true)
         outline.setAccessibilityLabel("Archive contents")
         if onLoad == nil {
+            outline.headerView = nil
             outline.doubleAction = #selector(openSelection)
             outline.onSpace = { [weak self] in self?.togglePreview(nil) }
             outline.menu = NSMenu()
@@ -70,7 +88,9 @@ final class Browser: NSViewController {
                 NSMenuItem(title: "Open", action: #selector(openSelection), keyEquivalent: ""),
                 NSMenuItem(title: "Quick Look", action: #selector(togglePreview), keyEquivalent: ""),
                 .separator(),
-                NSMenuItem(title: "Extract…", action: #selector(extractSelection), keyEquivalent: ""),
+                NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: ""),
+                NSMenuItem(title: "Extract", action: #selector(extractSelection), keyEquivalent: ""),
+                NSMenuItem(title: "Extract To…", action: #selector(extractTo), keyEquivalent: ""),
             ]
         }
         scroll.documentView = outline
@@ -91,27 +111,67 @@ final class Browser: NSViewController {
         stopButton.controlSize = .small
         stopButton.target = self
         stopButton.action = #selector(stop)
-        let footer = NSStackView(views: [status, bar, stopButton])
-        footer.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-        footer.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        showButton.controlSize = .small
+        showButton.target = self
+        showButton.action = #selector(showExtracted)
+        extractButton.target = self
+        placeButton.isBordered = false
+        placeButton.menu?.delegate = self
+        placeButton.menu.map(menuNeedsUpdate)
+        placeButton.setAccessibilityLabel("Extract to")
+        let space = NSView()
+        space.setContentHuggingPriority(.init(1), for: .horizontal)
+        let footer = NSStackView(views: [status, bar, stopButton, showButton, space] + (onLoad == nil ? [placeButton, extractButton] : []))
+        footer.edgeInsets = NSEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
+        footer.heightAnchor.constraint(equalToConstant: onLoad == nil ? 56 : 32).isActive = true
 
-        view = NSView(frame: NSRect(x: 0, y: 0, width: 860, height: 540))
-        for part in [scroll, footer, message] {
+        view = onLoad == nil ? DropView(frame: NSRect(x: 0, y: 0, width: 940, height: 600)) : NSView(frame: NSRect(x: 0, y: 0, width: 860, height: 540))
+        let list = NSView()
+        split.isVertical = true
+        split.dividerStyle = .thin
+        split.addArrangedSubview(list)
+        if onLoad == nil {
+            // The split view keeps the proportions its parts start with.
+            split.frame = view.bounds
+            list.frame = NSRect(x: 0, y: 0, width: 510, height: 540)
+            pane.frame = NSRect(x: 511, y: 0, width: 429, height: 540)
+            split.addArrangedSubview(pane)
+            split.setHoldingPriority(.defaultHigh, forSubviewAt: 1) // the list takes up a resize; the preview keeps its width
+            pane.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+            pane.onOpen = { [weak self] in self?.openSelection(nil) }
+            pane.onButton = { [weak self] in self?.updatePreview(asked: true) }
+        }
+        list.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        let line = NSBox()
+        line.boxType = .separator
+        for (part, parent) in [(split, view), (footer, view), (line, view), (scroll, list), (message, list)] as [(NSView, NSView)] {
             part.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(part)
+            parent.addSubview(part)
         }
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: view.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            split.topAnchor.constraint(equalTo: view.topAnchor),
+            split.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            split.bottomAnchor.constraint(equalTo: line.topAnchor),
+            line.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            line.bottomAnchor.constraint(equalTo: footer.topAnchor),
             footer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            scroll.topAnchor.constraint(equalTo: list.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: list.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: list.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: list.bottomAnchor),
             message.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             message.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
         ])
         updateStatus()
+    }
+
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        outline.sizeToFit() // the Name column only follows the window's width if the columns start out filling it
     }
 
     override func viewDidAppear() {
@@ -122,7 +182,11 @@ final class Browser: NSViewController {
     }
 
     /// Stops everything when the window closes.
-    func close() { jobs.forEach { $0.progress.cancel() } }
+    func close() {
+        jobs.forEach { $0.progress.cancel() }
+        previewJob?.cancel()
+        if onLoad == nil { pane.close() }
+    }
 
     // MARK: - Work in the background
 
@@ -155,25 +219,41 @@ final class Browser: NSViewController {
     private func updateStatus() {
         bar.isHidden = jobs.isEmpty
         stopButton.isHidden = jobs.isEmpty
+        showButton.isHidden = extracted.isEmpty || !jobs.isEmpty
         bar.observedProgress = jobs.last?.progress
+        let nodes = selection
+        extractButton.title = nodes.isEmpty ? "Extract All" : nodes.count == 1 ? "Extract" : "Extract \(nodes.count) Items"
+        extractButton.isEnabled = archive != nil
         if let job = jobs.last {
             bar.startAnimation(nil)
             status.stringValue = job.title
             return
         }
         guard let archive else { status.stringValue = ""; return }
-        let selected = selection
-        let count = selected.isEmpty ? archive.fileCount : selected.count
-        let bytes = selected.isEmpty ? archive.root.size ?? 0 : selected.reduce(0) { $0 + ($1.size ?? 0) }
-        var text = "\(count.formatted()) \(count == 1 ? "item" : "items")\(selected.isEmpty ? "" : " selected"), \(bytes.formatted(.byteCount(style: .file)))"
+        let total = "\(archive.fileCount.formatted()) \(archive.fileCount == 1 ? "file" : "files"), \((archive.root.size ?? 0).formatted(.byteCount(style: .file)))"
+        if onLoad == nil { view.window?.subtitle = total }
         if onLoad != nil, Archive.volumes(for: url).count > 1 {
             // macOS only lets Quick Look read the one file that was selected.
-            text = "This is one part of a split archive. Open it in Peel to see everything."
+            status.stringValue = "This is one part of a split archive. Open it in Peel to see everything."
+        } else if let first = extracted.first {
+            status.stringValue = "Extracted to \(Self.name(of: first.deletingLastPathComponent()))"
         } else if archive.damage != nil {
-            text = "⚠︎ This archive is damaged. Some files may be missing.  " + text
+            status.stringValue = "⚠︎ This archive is damaged. Some files may be missing."
+        } else if nodes.count > 1 {
+            status.stringValue = "\(nodes.count) selected, \(nodes.reduce(0) { $0 + ($1.size ?? 0) }.formatted(.byteCount(style: .file)))"
+        } else {
+            status.stringValue = onLoad == nil ? "" : total
         }
-        status.stringValue = text
         status.toolTip = archive.damage
+    }
+
+    private static func name(of folder: URL) -> String { FileManager.default.displayName(atPath: folder.path) }
+
+    /// Next to the archive, unless that's a temporary folder or can't be written to.
+    private static func defaultPlace(for url: URL) -> URL {
+        let folder = url.deletingLastPathComponent()
+        if !Previews.contains(url), FileManager.default.isWritableFile(atPath: folder.path) { return folder }
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     }
 
     @objc private func stop() { jobs.last?.progress.cancel() }
@@ -187,6 +267,7 @@ final class Browser: NSViewController {
     func load() {
         message.stringValue = "Opening…"
         let url = url
+        if onLoad == nil { pane.show(NSWorkspace.shared.icon(forFile: url.path), title: url.lastPathComponent, detail: "", canOpen: false, .nothing) }
         run("Reading archive…", { try Archive(url: url, progress: $0) }) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -207,6 +288,7 @@ final class Browser: NSViewController {
                 reload()
                 // An archive of one folder: show what's in it.
                 if let only = contents(of: archive.root).first, contents(of: archive.root).count == 1 { outline.expandItem(only) }
+                updatePreview()
                 view.window?.toolbar?.validateVisibleItems()
                 onLoad?(nil)
             case .failure(let error):
@@ -232,6 +314,14 @@ final class Browser: NSViewController {
     }
 
     // MARK: - What's shown
+
+    /// Biggest and newest first; names and kinds from A.
+    private static func sort(by key: String) -> NSSortDescriptor { NSSortDescriptor(key: key, ascending: key == "name" || key == "kind") }
+
+    @objc private func sortChosen(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String else { return }
+        outline.sortDescriptors = [Self.sort(by: key)]
+    }
 
     private func contents(of node: Node) -> [Node] {
         if let known = shown[ObjectIdentifier(node)] { return known }
@@ -314,12 +404,30 @@ final class Browser: NSViewController {
         return selection
     }
 
+    /// The targets without anything that's already inside another of them.
+    private var chosen: [Node] {
+        let all = targets
+        return all.filter { node in !all.contains { node.isInside($0) } }
+    }
+
+    @objc func copy(_ sender: Any?) {
+        let nodes = chosen
+        guard !nodes.isEmpty, let archive else { return }
+        run("Copying…", { try archive.extract(nodes, into: Previews.folder.get(), progress: $0) }) { [weak self] result in
+            switch result {
+            case .success(let urls):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects(urls as [NSURL])
+            case .failure(let error): self?.report(error)
+            }
+        }
+    }
+
     @objc func openSelection(_ sender: Any?) {
         if sender as? NSOutlineView != nil, outline.clickedRow < 0 { return } // a double-click on a header or empty space
         let nodes = targets
-        for node in nodes where node.isFolder {
-            if outline.isItemExpanded(node) && nodes.count == 1 { outline.collapseItem(node) } else { outline.expandItem(node) }
-        }
+        // The first click of a double-click has already opened or closed the folder.
+        if sender as? NSOutlineView == nil { nodes.filter(\.isFolder).forEach(toggle) }
         let files = nodes.filter(\.isFile)
         guard !files.isEmpty, let archive else { return }
         run("Opening…", { try archive.extract(files, into: Previews.folder.get(), progress: $0) }) { [weak self] result in
@@ -341,41 +449,75 @@ final class Browser: NSViewController {
         }
     }
 
+    /// One click on a folder opens or closes it. The second click of a double-click does nothing more.
+    @objc private func clicked(_: Any?) {
+        guard NSApp.currentEvent?.clickCount == 1, NSApp.currentEvent?.modifierFlags.intersection([.command, .shift]).isEmpty == true,
+              outline.clickedRow >= 0, let node = outline.item(atRow: outline.clickedRow) as? Node, node.isFolder else { return }
+        toggle(node)
+    }
+
+    private func toggle(_ node: Node) {
+        if outline.isItemExpanded(node) { outline.animator().collapseItem(node) } else { outline.animator().expandItem(node) }
+    }
+
     /// Extracts what's selected, or everything if nothing is.
-    @objc func extractSelection(_ sender: Any?) {
-        guard let archive, let window = view.window else { return }
-        let chosen = targets.filter { node in !targets.contains { $0 !== node && node.isInside($0) } }
-        let nodes = chosen.isEmpty ? Array(archive.root.children.values) : chosen
+    @objc func extractSelection(_ sender: Any?) { extract(to: place) }
+
+    @objc func extractTo(_ sender: Any?) {
+        guard let window = view.window else { return }
+        let nodes = chosen
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.directoryURL = url.deletingLastPathComponent()
+        panel.directoryURL = place
         panel.prompt = "Extract"
-        panel.message = chosen.isEmpty ? "Choose where to extract everything."
-            : chosen.count == 1 ? "Choose where to extract “\(chosen[0].name)”." : "Choose where to extract \(chosen.count) items."
+        panel.message = nodes.isEmpty ? "Choose where to extract everything."
+            : nodes.count == 1 ? "Choose where to extract “\(nodes[0].name)”." : "Choose where to extract \(nodes.count) items."
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, let folder = panel.url else { return }
-            // Don't spill a whole archive's worth of loose files into the folder.
-            let wrapper = chosen.isEmpty && nodes.count > 1 ? url.deletingPathExtension().lastPathComponent : nil
-            run("Extracting…", { progress -> [URL] in
-                let staging = try Staging(near: folder)
-                let extracted = try archive.extract(nodes, into: staging, progress: progress)
-                guard let wrapper else {
-                    return try zip(nodes, extracted).map { try moveWithoutReplacing($1, to: folder.appendingPathComponent($0.name)) }
-                }
-                let wrapped = staging.url.appendingPathComponent(wrapper)
-                try FileManager.default.createDirectory(at: wrapped, withIntermediateDirectories: false)
-                for (node, file) in zip(nodes, extracted) { _ = try moveWithoutReplacing(file, to: wrapped.appendingPathComponent(node.name)) }
-                return [try moveWithoutReplacing(wrapped, to: folder.appendingPathComponent(wrapper))]
-            }) { [weak self] result in
-                switch result {
-                case .success(let urls): NSWorkspace.shared.activateFileViewerSelecting(urls)
-                case .failure(let error): self?.report(error)
-                }
+            place = folder
+            extract(to: folder, nodes)
+        }
+    }
+
+    private func extract(to folder: URL, _ picked: [Node]? = nil) {
+        guard let archive else { return }
+        let chosen = picked ?? chosen
+        let nodes = chosen.isEmpty ? Array(archive.root.children.values) : chosen
+        // Don't spill a whole archive's worth of loose files into the folder.
+        let wrapper = chosen.isEmpty && nodes.count > 1 ? Archive.baseName(of: url) : nil
+        extracted = []
+        run("Extracting…", { progress -> [URL] in
+            let staging = try Staging(near: folder)
+            let files = try archive.extract(nodes, into: staging, progress: progress)
+            guard let wrapper else {
+                return try zip(nodes, files).map { try moveWithoutReplacing($1, to: folder.appendingPathComponent($0.name)) }
+            }
+            let wrapped = staging.url.appendingPathComponent(wrapper)
+            try FileManager.default.createDirectory(at: wrapped, withIntermediateDirectories: false)
+            for (node, file) in zip(nodes, files) { _ = try moveWithoutReplacing(file, to: wrapped.appendingPathComponent(node.name)) }
+            return [try moveWithoutReplacing(wrapped, to: folder.appendingPathComponent(wrapper))]
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let urls):
+                extracted = urls
+                updateStatus()
+                NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: status.stringValue])
+            case .failure(let error): report(error)
             }
         }
     }
+
+    @objc private func showExtracted() { NSWorkspace.shared.activateFileViewerSelecting(extracted) }
+
+    @objc private func placeChosen(_ item: NSMenuItem) {
+        guard let folder = item.representedObject as? URL else { return extractTo(nil) }
+        place = folder
+    }
+
+    @objc func togglePane(_ sender: Any?) { pane.isHidden.toggle() }
 
     @objc func find(_ sender: Any?) { searchItem.beginSearchInteraction() }
 }
@@ -383,41 +525,69 @@ final class Browser: NSViewController {
 extension Browser: NSMenuItemValidation, NSToolbarItemValidation {
     private func isEnabled(_ action: Selector?) -> Bool {
         switch action {
-        case #selector(openSelection): return !targets.isEmpty
+        case #selector(openSelection), #selector(copy(_:)): return !targets.isEmpty
         case #selector(togglePreview): return targets.contains(where: \.isFile) || previewPanel != nil
-        case #selector(extractSelection), #selector(find): return archive != nil
+        case #selector(extractSelection), #selector(extractTo), #selector(find): return archive != nil
         default: return true
         }
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(extractSelection) { item.title = targets.isEmpty ? "Extract All…" : "Extract…" }
+        switch item.action {
+        case #selector(extractSelection): item.title = targets.isEmpty ? "Extract All" : "Extract"
+        case #selector(extractTo): item.title = targets.isEmpty ? "Extract All To…" : "Extract To…"
+        case #selector(togglePane): item.title = pane.isHidden ? "Show Preview" : "Hide Preview"
+        case #selector(sortChosen): item.state = outline.sortDescriptors.first?.key == item.representedObject as? String ? .on : .off
+        default: break
+        }
         return isEnabled(item.action)
     }
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool { isEnabled(item.action) }
 }
 
+extension Browser: NSMenuDelegate {
+    /// The "to Downloads" menu. A pull-down's first item is its label.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let files = FileManager.default
+        var folders = [Self.defaultPlace(for: url), files.urls(for: .downloadsDirectory, in: .userDomainMask)[0], files.urls(for: .desktopDirectory, in: .userDomainMask)[0], place]
+        folders = folders.enumerated().filter { i, folder in !folders[..<i].contains { $0.standardizedFileURL == folder.standardizedFileURL } }.map(\.element)
+        menu.removeAllItems()
+        menu.addItem(withTitle: "to \(Self.name(of: place))", action: nil, keyEquivalent: "")
+        for folder in folders {
+            let item = menu.addItem(withTitle: Self.name(of: folder), action: #selector(placeChosen), keyEquivalent: "")
+            item.representedObject = folder
+            item.target = self
+            item.state = folder.standardizedFileURL == place.standardizedFileURL ? .on : .off
+            item.image = NSWorkspace.shared.icon(forFile: folder.path)
+            item.image?.size = NSSize(width: 16, height: 16)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Choose Folder…", action: #selector(placeChosen), keyEquivalent: "").target = self
+    }
+}
+
 // MARK: - Toolbar
 
 extension Browser: NSToolbarDelegate {
-    func toolbarDefaultItemIdentifiers(_: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .preview, .extract, .search] }
-    func toolbarAllowedItemIdentifiers(_: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .space, .preview, .extract, .search] }
+    func toolbarDefaultItemIdentifiers(_: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .sort, .search] }
+    func toolbarAllowedItemIdentifiers(_: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, .space, .sort, .search] }
 
     func toolbar(_: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar _: Bool) -> NSToolbarItem? {
-        func button(_ label: String, _ symbol: String, _ tip: String, _ action: Selector) -> NSToolbarItem {
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.label = label
-            item.toolTip = tip
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-            item.isBordered = true
-            item.target = self
-            item.action = action
-            return item
-        }
         switch id {
-        case .preview: return button("Quick Look", "eye", "Preview the selected file", #selector(togglePreview))
-        case .extract: return button("Extract", "square.and.arrow.down", "Extract the selection, or everything", #selector(extractSelection))
+        case .sort:
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = "Sort"
+            item.toolTip = "Sort the files"
+            item.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "Sort")
+            item.showsIndicator = false
+            for (title, key) in [("Name", "name"), ("Size", "size"), ("Date Modified", "date"), ("Kind", "kind")] {
+                let choice = item.menu.addItem(withTitle: title, action: #selector(sortChosen), keyEquivalent: "")
+                choice.representedObject = key
+                choice.target = self
+            }
+            return item
         case .search:
             searchItem.preferredWidthForSearchField = 220
+            searchItem.searchField.placeholderString = "Find a file"
             searchItem.searchField.target = self
             searchItem.searchField.action = #selector(search)
             return searchItem
@@ -427,7 +597,7 @@ extension Browser: NSToolbarDelegate {
 }
 
 private extension NSToolbarItem.Identifier {
-    static let preview = Self("preview"), extract = Self("extract"), search = Self("search")
+    static let sort = Self("sort"), search = Self("search")
 }
 
 // MARK: - Outline
@@ -441,10 +611,12 @@ extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
     func outlineView(_: NSOutlineView, sortDescriptorsDidChange _: [NSSortDescriptor]) { reload() }
     func outlineView(_: NSOutlineView, typeSelectStringFor _: NSTableColumn?, item: Any) -> String? { (item as! Node).name }
 
+    func outlineView(_: NSOutlineView, rowViewForItem _: Any) -> NSTableRowView? { RowView() }
+
     func outlineViewSelectionDidChange(_: Notification) {
+        extracted = []
         updateStatus()
-        view.window?.toolbar?.validateVisibleItems()
-        if previewPanel != nil { updatePreview() }
+        updatePreview()
     }
 
     func outlineView(_: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
@@ -455,6 +627,7 @@ extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
         case "name":
             cell.textField?.stringValue = node.name
             cell.imageView?.image = node.icon
+            cell.textField?.textColor = node.isEncrypted && archive?.isUnlocked == false ? .secondaryLabelColor : .labelColor
         case "size": cell.textField?.stringValue = node.size?.formatted(.byteCount(style: .file)) ?? "--"
         case "date": cell.textField?.stringValue = node.modified?.formatted(date: .abbreviated, time: .shortened) ?? "--"
         default: cell.textField?.stringValue = node.kindName + (node.isEncrypted ? " (locked)" : "")
@@ -480,8 +653,8 @@ extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
             NSLayoutConstraint.activate([
                 image.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
                 image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                image.widthAnchor.constraint(equalToConstant: 16),
-                image.heightAnchor.constraint(equalToConstant: 16),
+                image.widthAnchor.constraint(equalToConstant: 20),
+                image.heightAnchor.constraint(equalToConstant: 20),
             ])
             leading = image.trailingAnchor
         } else {
@@ -492,7 +665,7 @@ extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
             label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         }
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leading, constant: id.rawValue == "name" ? 6 : 0),
+            label.leadingAnchor.constraint(equalTo: leading, constant: id.rawValue == "name" ? 8 : 0),
             label.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
             label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
@@ -552,14 +725,15 @@ final class Drag {
             left = nodes.count
             let progress = Progress(totalUnitCount: -1)
             DispatchQueue.main.async { self.browser?.begin("Extracting…", progress) }
-            extracted = Result {
+            let result = Result {
                 let staging = try Staging(near: url)
                 self.staging = staging
                 return try archive.extract(nodes, into: staging, progress: progress)
             }
+            extracted = result
             DispatchQueue.main.async {
                 self.browser?.end(progress)
-                if case .failure(let error) = self.extracted { self.browser?.report(error) }
+                if case .failure(let error) = result { self.browser?.report(error) }
             }
         }
         defer {
@@ -581,15 +755,16 @@ extension Browser: NSFilePromiseProviderDelegate {
 
     func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler done: @escaping (Error?) -> Void) {
         guard let item = provider as? DragItem, let node = item.node, let drag = item.drag else { return done(CocoaError(.fileNoSuchFile)) }
-        do { try drag.deliver(node, to: url); done(nil) } catch { done(error) }
+        do { try drag.deliver(node, to: url); done(nil) } catch is CancellationError { done(CocoaError(.userCancelled)) } catch { done(error) }
     }
 }
 
 // MARK: - Quick Look
 
-/// Files extracted to be looked at. They stay until Peel quits, since other apps may still have them open.
-// ponytail: no size limit, so previewing many huge files in one sitting uses that much disk. Evict oldest if it matters.
+/// Files extracted to be looked at, opened or copied. They stay until Peel quits, since other apps may still have them open.
+/// Previews are the exception: past `limit`, each window deletes its oldest ones.
 enum Previews {
+    static let limit: Int64 = 1 << 30
     static let folder = Result { try Staging(near: FileManager.default.temporaryDirectory) }
     static func contains(_ url: URL) -> Bool {
         guard case .success(let staging) = folder else { return false }
@@ -622,38 +797,108 @@ extension Browser: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
         panel.dataSource = self
         panel.delegate = self
         updatePreview()
+        panel.reloadData()
     }
     override func endPreviewPanelControl(_: QLPreviewPanel!) {
         previewPanel = nil
-        previewed = nil
-        previewJob?.cancel()
+        updatePreview()
     }
 
-    private func updatePreview() {
-        let node = selection.first(where: \.isFile)
-        guard node !== previewed else { return }
-        previewed = node
-        previewJob?.cancel()
-        if let node, let archive, previewFiles[ObjectIdentifier(node)] == nil {
-            // ponytail: reads .tar.gz and solid archives from the start for every preview. Extract neighbours too if that's slow.
-            previewJob = run("Loading preview…", { try archive.extract([node], into: Previews.folder.get(), progress: $0)[0] }) { [weak self] result in
+    /// Loads what's selected, for the pane and for Quick Look. Big and locked files wait until they're asked for.
+    private func updatePreview(asked: Bool = false) {
+        guard onLoad == nil, let archive else { return }
+        let selected = selection
+        let node = selected.count == 1 || previewPanel != nil ? selected.first(where: \.isFile) : nil
+        if node !== previewed || asked {
+            previewJob?.cancel()
+            (previewJob, previewed, previewProblem) = (nil, node, nil)
+        }
+        defer {
+            showPane()
+            previewPanel?.reloadData()
+        }
+        guard let node, previewFile(node) == nil, previewJob == nil, previewProblem == nil else { return }
+        let small = (node.size ?? 0) <= 100_000_000
+        guard asked || previewPanel != nil || (small && (!node.isEncrypted || archive.isUnlocked)) else { return }
+
+        let nearby = archive.canSkip ? [] : neighbours(of: node)
+        let progress = Progress(totalUnitCount: -1)
+        previewJob = progress
+        if !small { begin("Loading preview…", progress) }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { () throws -> [(node: Node, url: URL)] in
+                let folder = try Previews.folder.get(), nodes = [node] + nearby
+                if !nearby.isEmpty, let urls = try? archive.extract(nodes, into: folder, progress: progress) { return Array(zip(nodes, urls)) }
+                return [(node, try archive.extract([node], into: folder, progress: progress)[0])]
+            }
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                switch result {
-                case .success(let url): previewFiles[ObjectIdentifier(node)] = url
-                case .failure(let error):
-                    guard previewed === node else { return } // stopped because the selection moved on
+                if !small { end(progress) }
+                if case .success(let files) = result { keep(files.reversed()) }
+                guard previewJob === progress else { return } // the selection moved on
+                previewJob = nil
+                if case .failure(let error) = result {
                     previewPanel?.orderOut(nil)
-                    return report(error)
+                    if !(error is CancellationError) { previewProblem = error.localizedDescription }
                 }
-                if previewed === node { previewPanel?.reloadData() }
+                showPane()
+                previewPanel?.reloadData()
             }
         }
-        previewPanel?.reloadData()
+    }
+
+    private func showPane() {
+        guard let archive else { return }
+        let nodes = selection
+        func bytes(_ size: Int64?) -> String { (size ?? 0).formatted(.byteCount(style: .file)) }
+        guard let node = nodes.first else {
+            return pane.show(NSWorkspace.shared.icon(forFile: url.path), title: url.lastPathComponent,
+                             detail: "Click a file to see it. Drag it out to save it.", canOpen: false, .nothing)
+        }
+        if nodes.count > 1 {
+            return pane.show(NSImage(named: NSImage.multipleDocumentsName) ?? node.icon, title: "\(nodes.count) items selected",
+                             detail: bytes(nodes.reduce(0) { $0 + ($1.size ?? 0) }), canOpen: false, .nothing)
+        }
+        let count = node.children.count
+        var details = [node.isFolder ? "\(count) \(count == 1 ? "item" : "items")" : node.kindName]
+        if let size = node.size { details.append(bytes(size)) }
+        if let date = node.modified { details.append(date.formatted(date: .abbreviated, time: .shortened)) }
+        let content: PreviewPane.Content
+        if !node.isFile { content = .nothing }
+        else if let file = previewFile(node) { content = .file(file) }
+        else if let previewProblem { content = .problem(previewProblem) }
+        else if previewJob != nil { content = .loading }
+        else { content = .button(node.isEncrypted && !archive.isUnlocked ? "Enter Password…" : "Load Preview") }
+        pane.show(node.icon.copy() as! NSImage, title: node.name, detail: details.joined(separator: "  ·  "), canOpen: node.isFile, content)
+    }
+
+    private func previewFile(_ node: Node) -> URL? { previewFiles.first { $0.node === node }?.url }
+
+    /// The small files listed after this one. Archives that must be read from the start get these in the same pass,
+    /// so moving down the list doesn't read it all again for each file.
+    private func neighbours(of node: Node) -> [Node] {
+        guard let folder = node.parent, case let files = contents(of: folder), let at = files.firstIndex(where: { $0 === node }) else { return [] }
+        var room: Int64 = 50_000_000
+        return files[(at + 1)...].prefix(20).filter { file in
+            guard file.isFile, !file.isEncrypted, previewFile(file) == nil, let size = file.size, size <= room else { return false }
+            room -= size
+            return true
+        }
+    }
+
+    private func keep(_ files: [(node: Node, url: URL)]) {
+        previewFiles += files
+        var total = previewFiles.reduce(0) { $0 + ($1.node.size ?? 0) }
+        while total > Previews.limit, previewFiles.count > 1 {
+            let oldest = previewFiles.removeFirst()
+            total -= oldest.node.size ?? 0
+            try? FileManager.default.removeItem(at: oldest.url)
+        }
     }
 
     func numberOfPreviewItems(in _: QLPreviewPanel!) -> Int { previewed == nil ? 0 : 1 }
     func previewPanel(_: QLPreviewPanel!, previewItemAt _: Int) -> QLPreviewItem! {
-        previewed.map { Item(previewFiles[ObjectIdentifier($0)], $0.name) }
+        previewed.map { Item(previewFile($0), $0.name) }
     }
 
     /// Arrow keys move through the list while the preview is in front.
@@ -669,6 +914,15 @@ extension Browser: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
               let icon = cell.imageView, let window = icon.window else { return .zero }
         return window.convertToScreen(icon.convert(icon.bounds, to: nil))
     }
+}
+
+/// A soft tint for the selection, so names and icons stay readable on it.
+final class RowView: NSTableRowView {
+    override func drawSelection(in _: NSRect) {
+        (isEmphasized ? NSColor.peel.withAlphaComponent(0.16) : NSColor.labelColor.withAlphaComponent(0.08)).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 10, dy: 1), xRadius: 7, yRadius: 7).fill()
+    }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 }
 
 final class Outline: NSOutlineView {
