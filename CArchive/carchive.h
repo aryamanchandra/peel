@@ -28,6 +28,7 @@ int archive_read_support_format_cab(struct archive *);
 int archive_read_support_format_cpio(struct archive *);
 int archive_read_support_format_iso9660(struct archive *);
 int archive_read_support_format_lha(struct archive *);
+int archive_read_support_format_raw(struct archive *);
 int archive_read_support_format_rar(struct archive *);
 int archive_read_support_format_rar5(struct archive *);
 int archive_read_support_format_tar(struct archive *);

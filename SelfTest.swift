@@ -85,6 +85,17 @@ func selfTest() throws {
     let sliced = try Archive(url: path("slice.zip.002"))
     expect(try Data(contentsOf: pull(sliced, "src/big.bin")[0]) == big, "split zip")
 
+    // One compressed file, not an archive.
+    try "just text".write(to: path("notes.txt"), atomically: true, encoding: .utf8)
+    for (tool, ext) in [("gzip", "gz"), ("bzip2", "bz2")] {
+        run("/usr/bin/" + tool, "-k", "notes.txt")
+        let archive = try Archive(url: path("notes.txt." + ext))
+        let inside = text(try pull(archive, "notes.txt")[0])
+        expect(archive.root.children.keys.sorted() == ["notes.txt"] && inside == "just text", "single .\(ext) file")
+    }
+    let bases = ["x.zip", "x.tar.gz", "x.part1.rar", "x.zip.001", "x", "v1.2.zip", ".zip"].map { Archive.baseName(of: path($0)) }
+    expect(bases == ["x", "x", "x", "x", "x", "v1.2", ".zip"], "folder names \(bases)")
+
     // Passwords.
     run("/usr/bin/zip", "-qry", "-P", "secret", "locked.zip", "src")
     let locked = try Archive(url: path("locked.zip"))

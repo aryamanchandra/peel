@@ -74,11 +74,15 @@ final class Archive {
     let url: URL
     let root = Node(name: "", parent: nil)
     private(set) var fileCount = 0
+    /// Whether one file can be read without reading everything before it.
+    let canSkip: Bool
     /// Set when the archive is damaged partway: what's listed is what came before the damage.
     private(set) var damage: String?
     /// Asks the user for a password. `wrong` is true after a failed attempt. nil means they cancelled.
     var askPassword: (_ wrong: Bool) -> String? = { _ in nil }
 
+    /// Whether a password that worked is already known.
+    var isUnlocked: Bool { passwordLock.withLock { password != nil } }
     private let passwordLock = NSLock()
     private var password: String?
 
@@ -91,7 +95,8 @@ final class Archive {
 
         struct Raw { var path, link, hardLink: Data?; var node: (Node) -> Void }
         var entries: [Raw] = []
-        let reader = try Reader(volumes: volumes, password: nil)
+        let single = Self.singleFileName(url)
+        let reader = try Reader(volumes: volumes, password: nil, singleFile: single != nil)
         let rar5 = readRar5Headers(volumes)
         do {
             while let entry = try reader.next() {
@@ -107,7 +112,7 @@ final class Archive {
                 func data(_ string: UnsafePointer<CChar>?) -> Data? { string.map { Data(bytes: $0, count: strlen($0)) } }
                 let isLink = type == S_IFLNK
                 entries.append(Raw(
-                    path: data(archive_entry_pathname(entry) ?? archive_entry_pathname_utf8(entry)),
+                    path: single.map { Data($0.utf8) } ?? data(archive_entry_pathname(entry) ?? archive_entry_pathname_utf8(entry)),
                     link: isLink ? data(archive_entry_symlink(entry)) : nil,
                     hardLink: data(archive_entry_hardlink(entry))
                 ) { node in
@@ -124,6 +129,7 @@ final class Archive {
         } catch ArchiveError.unreadable(let why) where !entries.isEmpty {
             damage = why
         }
+        canSkip = reader.isZip
 
         let decode = Self.decoder(for: entries.flatMap { [$0.path, $0.link, $0.hardLink].compactMap { $0 } })
         var hardLinks: [(Node, String)] = []
@@ -203,6 +209,20 @@ final class Archive {
         return [url]
     }
 
+    /// The archive's name without its extensions: "x" for x.zip, x.tar.gz, x.part1.rar and x.zip.001.
+    static func baseName(of url: URL) -> String {
+        let name = url.lastPathComponent
+        let base = name.replacing(#/(\.part\d+\.rar|(\.tar)?\.[^.]+|\.[^.]+\.\d{3,})$/#.ignoresCase(), with: "")
+        return base.isEmpty ? name : base
+    }
+
+    /// For one compressed file rather than an archive, such as notes.txt.gz, the name of the file inside.
+    private static func singleFileName(_ url: URL) -> String? {
+        let name = url.deletingPathExtension().lastPathComponent
+        guard ["gz", "bz2", "xz", "lzma", "z"].contains(url.pathExtension.lowercased()), !name.lowercased().hasSuffix(".tar") else { return nil }
+        return name
+    }
+
     // MARK: - Extracting
 
     /// Extracts `nodes` in one pass and moves each to where `destination` says. Nothing is moved unless everything extracted.
@@ -265,7 +285,7 @@ final class Archive {
 
         let quarantine = Quarantine(of: url)
         if let last = files.keys.max() {
-            let reader = try Reader(volumes: Self.volumes(for: url), password: password)
+            let reader = try Reader(volumes: Self.volumes(for: url), password: password, singleFile: Self.singleFileName(url) != nil)
             var index = 0
             while index <= last {
                 if progress.isCancelled { throw CancellationError() }
@@ -380,7 +400,7 @@ private final class Reader {
     private let handle: OpaquePointer
     private let hasPassword: Bool
 
-    init(volumes: [URL], password: String?) throws {
+    init(volumes: [URL], password: String?, singleFile: Bool) throws {
         handle = archive_read_new()
         hasPassword = password != nil
         // Named one by one because "all" adds mtree, which can pull in local files the archive names, and filters that run other programs.
@@ -392,6 +412,7 @@ private final class Reader {
                         archive_read_support_format_xar, archive_read_support_format_ar] {
             _ = support(handle)
         }
+        if singleFile { archive_read_support_format_raw(handle) }
         if let password { archive_read_add_passphrase(handle, password) }
         var paths: [UnsafePointer<CChar>?] = volumes.map { UnsafePointer(strdup($0.path)) } + [nil]
         defer { paths.forEach { free(UnsafeMutablePointer(mutating: $0)) } }
@@ -442,6 +463,7 @@ private final class Reader {
 /// Header layout: https://www.rarlab.com/technote.htm
 private func readRar5Headers(_ volumes: [URL]) -> [Int: (encrypted: Bool, checksum: UInt32?)] {
     var found: [Int: (encrypted: Bool, checksum: UInt32?)] = [:]
+    var index = -1
     for volume in volumes {
         guard let file = try? FileHandle(forReadingFrom: volume) else { return found }
         func read(_ offset: UInt64, _ count: Int) -> [UInt8] {
@@ -482,8 +504,8 @@ private func readRar5Headers(_ volumes: [URL]) -> [Int: (encrypted: Bool, checks
                     at = next
                 }
                 // A file split across volumes has a header in each. Only the last one's checksum covers the whole file.
-                let continues = flags & 8 != 0
-                found[continues ? found.count - 1 : found.count] = (encrypted, encrypted ? nil : checksum)
+                if flags & 8 == 0 { index += 1 }
+                found[index] = (encrypted, encrypted ? nil : checksum)
             }
             let (next, overflow) = offset.addingReportingOverflow(UInt64(end) + (data < 1 << 62 ? data : 0))
             if overflow || data >= 1 << 62 { break }
