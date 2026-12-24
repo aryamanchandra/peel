@@ -23,6 +23,8 @@ final class Browser: NSViewController {
     private lazy var place: URL = Self.defaultPlace(for: url) { didSet { placeButton.menu.map(menuNeedsUpdate) } }
     /// What the last Extract made.
     private var extracted: [URL] = []
+    /// How many items the last ⌘C copied.
+    private var copied = 0
     private lazy var searchItem = NSSearchToolbarItem(itemIdentifier: .search)
 
     /// Folders' contents as shown, filled in as they're opened. Emptied when the sort order or search changes.
@@ -237,6 +239,8 @@ final class Browser: NSViewController {
             status.stringValue = "This is one part of a split archive. Open it in Peel to see everything."
         } else if let first = extracted.first {
             status.stringValue = "Extracted to \(Self.name(of: first.deletingLastPathComponent()))"
+        } else if copied > 0 {
+            status.stringValue = "Copied \(copied) \(copied == 1 ? "item" : "items"). Paste in Finder with ⌘V."
         } else if archive.damage != nil {
             status.stringValue = "⚠︎ This archive is damaged. Some files may be missing."
         } else if nodes.count > 1 {
@@ -418,6 +422,9 @@ final class Browser: NSViewController {
             case .success(let urls):
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.writeObjects(urls as [NSURL])
+                self?.extracted = []
+                self?.copied = urls.count
+                self?.updateStatus()
             case .failure(let error): self?.report(error)
             }
         }
@@ -488,6 +495,7 @@ final class Browser: NSViewController {
         // Don't spill a whole archive's worth of loose files into the folder.
         let wrapper = chosen.isEmpty && nodes.count > 1 ? Archive.baseName(of: url) : nil
         extracted = []
+        copied = 0
         run("Extracting…", { progress -> [URL] in
             let staging = try Staging(near: folder)
             let files = try archive.extract(nodes, into: staging, progress: progress)
@@ -615,6 +623,7 @@ extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
 
     func outlineViewSelectionDidChange(_: Notification) {
         extracted = []
+        copied = 0
         updateStatus()
         updatePreview()
     }
